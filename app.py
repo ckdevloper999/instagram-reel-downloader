@@ -20,7 +20,7 @@ def valid_instagram_url(value: str) -> bool:
         return (
             parsed.scheme in {"http", "https"}
             and (parsed.hostname or "").lower() in ALLOWED_HOSTS
-            and parsed.path.startswith(("/reel/", "/reels/", "/p/", "/tv/"))
+            and parsed.path.startswith(("/reel/", "/reels/", "/p/", "/tv/", "/share/"))
         )
     except (TypeError, ValueError):
         return False
