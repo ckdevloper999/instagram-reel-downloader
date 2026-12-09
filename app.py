@@ -1,127 +1,132 @@
-import base64
-import glob
-import os
-import tempfile
+import os,secrets,hashlib,hmac,glob,tempfile,time
+from datetime import datetime,timezone
 from io import BytesIO
 from urllib.parse import urlparse
-
-from flask import Flask, jsonify, request, send_file
+from functools import wraps
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from flask import Flask,request,jsonify,render_template,redirect,url_for,session,flash,send_file
+from werkzeug.security import check_password_hash
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
-
-app = Flask(__name__)
-MAX_FILE_SIZE = 100 * 1024 * 1024  # 100 MB
-ALLOWED_HOSTS = {"instagram.com", "www.instagram.com"}
-
-
-def valid_instagram_url(value: str) -> bool:
-    try:
-        parsed = urlparse(value.strip())
-        return (
-            parsed.scheme in {"http", "https"}
-            and (parsed.hostname or "").lower() in ALLOWED_HOSTS
-            and parsed.path.startswith(("/reel/", "/reels/", "/p/", "/tv/", "/share/"))
-        )
-    except (TypeError, ValueError):
-        return False
-
-
-def write_optional_cookies(folder: str):
-    encoded = os.environ.get("IG_COOKIES_B64", "").strip()
-    if not encoded:
-        return None
-    try:
-        cookie_bytes = base64.b64decode(encoded, validate=True)
-        cookie_path = os.path.join(folder, "cookies.txt")
-        with open(cookie_path, "wb") as cookie_file:
-            cookie_file.write(cookie_bytes)
-        return cookie_path
-    except Exception as exc:
-        raise ValueError("IG_COOKIES_B64 is not valid Base64.") from exc
-
-
+app=Flask(__name__);app.secret_key=os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",SESSION_COOKIE_SECURE=True,PERMANENT_SESSION_LIFETIME=3600)
+MAX_FILE_SIZE=100*1024*1024
+def db():
+ dsn=os.environ.get("SUPABASE_DB_URL","").strip()
+ if not dsn: raise RuntimeError("SUPABASE_DB_URL is missing")
+ return psycopg2.connect(dsn,sslmode="require",connect_timeout=10)
+def admin(fn):
+ @wraps(fn)
+ def w(*a,**kw):
+  if not session.get("cnx_admin"): return (jsonify(error="Admin login required."),401) if request.path.startswith("/api/") else redirect(url_for("login"))
+  return fn(*a,**kw)
+ return w
+def valid_url(v):
+ try:
+  p=urlparse(v.strip());return p.scheme in ("http","https") and p.hostname in ("instagram.com","www.instagram.com") and p.path.startswith(("/reel/","/reels/","/p/","/tv/","/share/"))
+ except Exception:return False
 @app.get("/")
-def api_info():
-    return jsonify(
-        name="Instagram Reel Downloader API",
-        version="1.0.0",
-        endpoints={
-            "health": "GET /health",
-            "download": "POST /api/v1/download",
-        },
-        download_request={"url": "https://www.instagram.com/reel/REEL_ID/"},
-        download_response="MP4 file (application/octet-stream or video/mp4)",
-    )
-
-
+def home():return jsonify(name="CNX Instagram Downloader API",version="2.0",admin="/admin",download="POST /api/v1/download (X-API-Key required)")
 @app.get("/health")
 def health():
-    return jsonify(status="ok")
-
-
+ try:
+  with db() as c:c.cursor().execute("SELECT 1")
+  return jsonify(status="ok",database="connected")
+ except Exception:return jsonify(status="degraded",database="unavailable"),503
+@app.get("/admin")
+def panel():return redirect(url_for("login")) if not session.get("cnx_admin") else render_template("admin.html")
+@app.route("/admin/login",methods=["GET","POST"])
+def login():
+ if request.method=="POST":
+  u=os.environ.get("ADMIN_USERNAME","");h=os.environ.get("ADMIN_PASSWORD_HASH","")
+  if u and h and hmac.compare_digest(request.form.get("username",""),u) and check_password_hash(h,request.form.get("password","")):
+   session.clear();session["cnx_admin"]=True;session.permanent=True;return redirect("/admin")
+  time.sleep(.6);flash("Incorrect username or password.")
+ return render_template("login.html")
+@app.post("/admin/logout")
+@admin
+def logout():session.clear();return redirect("/admin/login")
+@app.get("/api/v1/admin/keys")
+@admin
+def keys():
+ try:
+  with db() as c:
+   with c.cursor(cursor_factory=RealDictCursor) as q:
+    q.execute("SELECT id,name,key_prefix,status,requests_per_minute,daily_request_limit,expires_at,last_used_at,created_at FROM private.api_keys ORDER BY created_at DESC")
+    return jsonify(keys=[dict(x) for x in q.fetchall()])
+ except Exception:app.logger.exception("keys");return jsonify(error="Database unavailable. Configure SUPABASE_DB_URL."),503
+@app.post("/api/v1/admin/keys")
+@admin
+def create_key():
+ b=request.get_json(silent=True) or {};name=str(b.get("name","")).strip()[:80];rpm=b.get("requests_per_minute",10);daily=b.get("daily_request_limit");expiry=b.get("expires_at")
+ if not name:return jsonify(error="Key name required."),400
+ if not isinstance(rpm,int) or isinstance(rpm,bool) or not 1<=rpm<=10000:return jsonify(error="RPM must be 1–10000."),400
+ if daily is not None and (not isinstance(daily,int) or isinstance(daily,bool) or daily<1):return jsonify(error="Daily limit must be positive or null."),400
+ raw="cnx_"+secrets.token_urlsafe(32);digest=hashlib.sha256(raw.encode()).hexdigest()
+ try:
+  with db() as c:
+   with c.cursor(cursor_factory=RealDictCursor) as q:
+    q.execute("""INSERT INTO private.api_keys(name,key_prefix,key_hash,status,requests_per_minute,daily_request_limit,expires_at) VALUES(%s,%s,%s,'active',%s,%s,%s) RETURNING id,name,key_prefix,status,requests_per_minute,daily_request_limit,expires_at,created_at""",(name,raw[:12],digest,rpm,daily,expiry));row=dict(q.fetchone())
+  return jsonify(key=raw,api_key=row),201
+ except Exception:app.logger.exception("create key");return jsonify(error="Could not create key. Check database/schema."),503
+@app.post("/api/v1/admin/keys/<key_id>/revoke")
+@admin
+def revoke(key_id):
+ try:
+  with db() as c:
+   with c.cursor() as q:q.execute("UPDATE private.api_keys SET status='revoked',updated_at=now() WHERE id=%s AND status='active'",(key_id,));n=q.rowcount
+  return (jsonify(success=True) if n else (jsonify(error="Active key not found."),404))
+ except Exception:app.logger.exception("revoke");return jsonify(error="Database unavailable."),503
+@app.get("/api/v1/admin/usage/summary")
+@admin
+def usage():
+ try:
+  with db() as c:
+   with c.cursor(cursor_factory=RealDictCursor) as q:
+    q.execute("""SELECT COUNT(*)::int total_requests,COUNT(*) FILTER(WHERE created_at>=date_trunc('day',now()))::int today_requests,COUNT(*) FILTER(WHERE http_status<400)::int successful_requests FROM private.api_usage""");s=dict(q.fetchone())
+    q.execute("SELECT COUNT(*)::int n FROM private.api_keys WHERE status='active'");s["active_keys"]=q.fetchone()["n"]
+  s["success_rate"]=round(100*s["successful_requests"]/s["total_requests"],1) if s["total_requests"] else 0;s["daily_limit"]=None;return jsonify(s)
+ except Exception:app.logger.exception("usage");return jsonify(error="Database unavailable."),503
+def log_use(k,status,ms=0,size=0):
+ try:
+  with db() as c:c.cursor().execute("INSERT INTO private.api_usage(api_key_id,endpoint,http_status,duration_ms,response_bytes) VALUES(%s,'/api/v1/download',%s,%s,%s)",(k,status,ms,size))
+ except Exception:app.logger.exception("usage log")
+def authorize():
+ raw=request.headers.get("X-API-Key","")
+ if not raw:return None,(jsonify(error="Missing X-API-Key header."),401)
+ try:
+  with db() as c:
+   with c.cursor(cursor_factory=RealDictCursor) as q:
+    q.execute("SELECT id,status,requests_per_minute,daily_request_limit,expires_at FROM private.api_keys WHERE key_hash=%s",(hashlib.sha256(raw.encode()).hexdigest(),));k=q.fetchone()
+    if not k or k["status"]!="active":return None,(jsonify(error="Invalid or inactive API key."),401)
+    if k["expires_at"] and k["expires_at"]<=datetime.now(timezone.utc):return None,(jsonify(error="API key expired."),401)
+    q.execute("SELECT COUNT(*)::int n FROM private.api_usage WHERE api_key_id=%s AND created_at>=now()-interval '1 minute'",(k["id"],))
+    if q.fetchone()["n"]>=k["requests_per_minute"]:return None,(jsonify(error="Rate limit exceeded."),429)
+    if k["daily_request_limit"] is not None:
+     q.execute("SELECT COUNT(*)::int n FROM private.api_usage WHERE api_key_id=%s AND created_at>=date_trunc('day',now())",(k["id"],))
+     if q.fetchone()["n"]>=k["daily_request_limit"]:return None,(jsonify(error="Daily limit exceeded."),429)
+    q.execute("UPDATE private.api_keys SET last_used_at=now(),updated_at=now() WHERE id=%s",(k["id"],));return k,None
+ except Exception:app.logger.exception("auth");return None,(jsonify(error="API authentication unavailable."),503)
 @app.post("/api/v1/download")
 def download():
-    payload = request.get_json(silent=True)
-    if not isinstance(payload, dict):
-        return jsonify(error="Send a JSON object containing a 'url' field."), 400
-
-    url = payload.get("url")
-    if not isinstance(url, str) or not valid_instagram_url(url):
-        return jsonify(error="Enter a valid public Instagram Reel, post, IGTV, or share URL."), 400
-
-    try:
-        with tempfile.TemporaryDirectory(prefix="reelsave_") as workdir:
-            cookies_path = write_optional_cookies(workdir)
-            output_template = os.path.join(workdir, "instagram_video.%(ext)s")
-            options = {
-                "outtmpl": output_template,
-                "format": "best[ext=mp4]/best",
-                "merge_output_format": "mp4",
-                "max_filesize": MAX_FILE_SIZE,
-                "noplaylist": True,
-                "quiet": True,
-                "no_warnings": True,
-                "retries": 2,
-                "socket_timeout": 20,
-            }
-            if cookies_path:
-                options["cookiefile"] = cookies_path
-
-            with YoutubeDL(options) as ydl:
-                ydl.download([url])
-
-            candidates = [
-                path for path in glob.glob(os.path.join(workdir, "instagram_video.*"))
-                if os.path.isfile(path) and not path.endswith(".part")
-            ]
-            if not candidates:
-                return jsonify(error="Instagram did not provide a downloadable video."), 422
-
-            video_path = max(candidates, key=os.path.getsize)
-            file_size = os.path.getsize(video_path)
-            if file_size > MAX_FILE_SIZE:
-                return jsonify(error="The video exceeds the 100 MB download limit."), 413
-
-            with open(video_path, "rb") as video_file:
-                video_data = BytesIO(video_file.read())
-
-        video_data.seek(0)
-        return send_file(
-            video_data,
-            mimetype="video/mp4",
-            as_attachment=True,
-            download_name="instagram-reel.mp4",
-            max_age=0,
-        )
-    except ValueError as exc:
-        return jsonify(error=str(exc)), 500
-    except DownloadError:
-        return jsonify(error="Download failed. The post may be unavailable, restricted, or unsupported."), 422
-    except Exception:
-        app.logger.exception("Unexpected download error")
-        return jsonify(error="Something went wrong while downloading. Please try again later."), 500
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5000"))
-    app.run(host="0.0.0.0", port=port)
+ k,e=authorize()
+ if e:return e
+ t=time.monotonic();b=request.get_json(silent=True) or {};url=b.get("url")
+ if not isinstance(url,str) or not valid_url(url):log_use(k["id"],400);return jsonify(error="Provide a valid public Instagram Reel/post/share URL."),400
+ try:
+  with tempfile.TemporaryDirectory(prefix="cnxreel_") as d:
+   opts={"outtmpl":os.path.join(d,"video.%(ext)s"),"format":"best[ext=mp4]/best","merge_output_format":"mp4","max_filesize":MAX_FILE_SIZE,"noplaylist":True,"quiet":True,"no_warnings":True,"retries":2,"socket_timeout":20}
+   encoded=os.environ.get("IG_COOKIES_B64","").strip()
+   if encoded:
+    cp=os.path.join(d,"cookies.txt");open(cp,"wb").write(__import__("base64").b64decode(encoded,validate=True));opts["cookiefile"]=cp
+   with YoutubeDL(opts) as y: y.download([url])
+   paths=[p for p in glob.glob(os.path.join(d,"video.*")) if os.path.isfile(p) and not p.endswith(".part")]
+   if not paths:log_use(k["id"],422,int((time.monotonic()-t)*1000));return jsonify(error="No downloadable video found."),422
+   p=max(paths,key=os.path.getsize);size=os.path.getsize(p)
+   if size>MAX_FILE_SIZE:log_use(k["id"],413);return jsonify(error="Video exceeds 100 MB."),413
+   data=BytesIO(open(p,"rb").read())
+  data.seek(0);log_use(k["id"],200,int((time.monotonic()-t)*1000),size);return send_file(data,mimetype="video/mp4",as_attachment=True,download_name="instagram-reel.mp4")
+ except DownloadError:log_use(k["id"],422,int((time.monotonic()-t)*1000));return jsonify(error="Instagram download failed or post is restricted."),422
+ except Exception:app.logger.exception("download");log_use(k["id"],500);return jsonify(error="Download failed."),500
+if __name__=="__main__":app.run(host="0.0.0.0",port=int(os.environ.get("PORT","5000")))
