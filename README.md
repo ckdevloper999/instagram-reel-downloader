@@ -1,89 +1,79 @@
-Instagram Reel Downloader
+# Instagram Reel Downloader API
 
-A Python-powered Instagram Reel downloader built with Flask and yt-dlp.
+A Flask + yt-dlp HTTP API for downloading public Instagram video posts that you own or are authorized to save. This repository provides an API only; it does not include a user-facing website.
 
-Features
+## Base URL
 
-- Download Instagram Reels using a URL.
-- Supports Instagram posts, Reels, and IGTV links.
-- Responsive, mobile-friendly interface.
-- Dark-themed user interface.
-- Optional Instagram cookies configuration for authorized access.
-- 100 MB download size limit.
-- Health-check endpoint for deployment monitoring.
-- Ready for deployment on Render.
+After deployment, use your Render service URL as the API base URL.
 
-Tech Stack
+## Endpoints
 
-- Python
-- Flask
-- yt-dlp
-- Gunicorn
-- HTML and CSS
+### GET /
 
-Local Installation
+Returns API information and available endpoints as JSON.
 
-1. Clone the repository:
-   
-   git clone https://github.com/ckdevloper999/instagram-reel-downloader.git
+### GET /health
+
+Health check.
+
+Example response:
+
+```json
+{"status":"ok"}
+```
+
+### POST /api/v1/download
+
+Submit a JSON request containing an Instagram URL. A successful response is the MP4 file itself, not JSON.
+
+Request:
+
+```http
+POST /api/v1/download
+Content-Type: application/json
+
+{
+  "url": "https://www.instagram.com/reel/REEL_ID/"
+}
+```
+
+Example with curl:
+
+```bash
+curl -X POST "https://YOUR-RENDER-SERVICE.onrender.com/api/v1/download" \
+  -H "Content-Type: application/json" \
+  -d '{"url":"https://www.instagram.com/reel/REEL_ID/"}' \
+  --output instagram-reel.mp4
+```
+
+A successful request returns an MP4 attachment. Errors return JSON with an `error` field and an appropriate HTTP status code.
+
+Accepted URL paths include `/reel/`, `/reels/`, `/p/`, `/tv/`, and `/share/`. Accepting a URL format does not guarantee Instagram will make that content downloadable. Private, restricted, deleted, or login-gated content may fail.
+
+## Limits and configuration
+
+- Maximum download size: 100 MB.
+- Optional `IG_COOKIES_B64`: Base64-encoded Netscape-format cookies for content you are authorized to access. Keep this secret; never commit cookies to GitHub.
+- The service does not bypass private-account restrictions or access controls.
+
+## Local setup
+
+```bash
+git clone https://github.com/ckdevloper999/instagram-reel-downloader.git
 cd instagram-reel-downloader
+pip install -r requirements.txt
+python app.py
+```
 
-2. Install dependencies:
-   
-   pip install -r requirements.txt
+The API listens on `http://127.0.0.1:5000` by default.
 
-3. Start the application:
-   
-   python app.py
+## Render deployment
 
-4. Open:
-   
-   "http://127.0.0.1:5000"
+Create a Python Web Service connected to this repository. Use:
 
-Render Deployment
+- Build: `pip install -r requirements.txt`
+- Start: `gunicorn app:app --workers 2 --threads 4 --timeout 180`
 
-1. Push the project to GitHub.
+## Responsible use
 
-2. Open "Render" (https://render.com/).
-
-3. Create a new Web Service.
-
-4. Connect this GitHub repository.
-
-5. Select the Python runtime if prompted.
-
-6. Use the build and start commands configured in "render.yaml", or set:
-   
-   Build Command
-   
-   pip install -r requirements.txt
-   
-   Start Command
-   
-   gunicorn app:app
-
-7. Deploy.
-
-Environment Variables
-
-Optional:
-
-- "IG_COOKIES_B64" — Base64-encoded Netscape-format cookies for accounts and content you are authorized to access.
-
-Never commit cookies, passwords, or private credentials to GitHub.
-
-Health Check
-
-The application provides:
-
-"/health"
-
-Responsible Use
-
-Use this project only to download content you own or have permission to download. Respect Instagram's terms, copyright, privacy, and applicable laws.
-
-This project does not bypass private-account restrictions or access controls.
-
-License
-
-MIT License.
+Only download content you own or have permission to save. Respect creators' rights, privacy, Instagram's terms, and applicable laws.
