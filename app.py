@@ -5,7 +5,7 @@ import tempfile
 from io import BytesIO
 from urllib.parse import urlparse
 
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, jsonify, request, send_file
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
@@ -41,8 +41,17 @@ def write_optional_cookies(folder: str):
 
 
 @app.get("/")
-def index():
-    return render_template("index.html")
+def api_info():
+    return jsonify(
+        name="Instagram Reel Downloader API",
+        version="1.0.0",
+        endpoints={
+            "health": "GET /health",
+            "download": "POST /api/v1/download",
+        },
+        download_request={"url": "https://www.instagram.com/reel/REEL_ID/"},
+        download_response="MP4 file (application/octet-stream or video/mp4)",
+    )
 
 
 @app.get("/health")
@@ -50,11 +59,15 @@ def health():
     return jsonify(status="ok")
 
 
-@app.post("/download")
+@app.post("/api/v1/download")
 def download():
-    url = (request.form.get("url") or "").strip()
-    if not valid_instagram_url(url):
-        return jsonify(error="Enter a valid public Instagram Reel, post, or IGTV URL."), 400
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify(error="Send a JSON object containing a 'url' field."), 400
+
+    url = payload.get("url")
+    if not isinstance(url, str) or not valid_instagram_url(url):
+        return jsonify(error="Enter a valid public Instagram Reel, post, IGTV, or share URL."), 400
 
     try:
         with tempfile.TemporaryDirectory(prefix="reelsave_") as workdir:
@@ -89,8 +102,6 @@ def download():
             if file_size > MAX_FILE_SIZE:
                 return jsonify(error="The video exceeds the 100 MB download limit."), 413
 
-            # Read the file before TemporaryDirectory exits; otherwise the response
-            # would point to a file that has already been deleted.
             with open(video_path, "rb") as video_file:
                 video_data = BytesIO(video_file.read())
 
