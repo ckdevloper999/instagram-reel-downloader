@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#090b13">
+  <meta name="description" content="Download Instagram videos with ReelSave.">
+  <title>ReelSave — Instagram Video Downloader</title>
+  <style>
+    :root{color-scheme:dark;--bg:#090b13;--panel:#111522;--muted:#929bb0;--text:#f5f7ff;--accent:#9b7cff;--accent2:#55d6c2}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 50% -15%,#29204c 0,transparent 48%),var(--bg);font-family:Inter,ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif;color:var(--text);display:flex;flex-direction:column}
+    .wrap{width:min(760px,calc(100% - 32px));margin:auto;padding:64px 0}
+    .brand{display:flex;justify-content:center;align-items:center;gap:11px;font-weight:800;letter-spacing:.2px;font-size:20px}
+    .logo{width:38px;height:38px;border-radius:13px;background:linear-gradient(135deg,var(--accent),#5b8cff);display:grid;place-items:center;box-shadow:0 8px 28px #8064ff55}
+    .logo svg{width:21px;height:21px}
+    h1{text-align:center;font-size:clamp(34px,7vw,58px);line-height:1.04;letter-spacing:-2px;margin:34px 0 14px}
+    h1 span{background:linear-gradient(90deg,#c5aaff,#77d9ec);-webkit-background-clip:text;background-clip:text;color:transparent}
+    .sub{text-align:center;color:var(--muted);font-size:16px;line-height:1.7;margin:0 auto 34px;max-width:540px}
+    .panel{background:linear-gradient(145deg,#171c2b,#101421);border:1px solid #ffffff14;border-radius:22px;padding:12px;box-shadow:0 24px 80px #0008}
+    form{display:flex;gap:10px}
+    input{flex:1;min-width:0;background:#090d18;border:1px solid #ffffff1c;border-radius:14px;padding:17px 16px;color:var(--text);font-size:15px;outline:none}
+    input:focus{border-color:var(--accent);box-shadow:0 0 0 3px #9b7cff22}
+    button{border:0;border-radius:14px;padding:0 22px;background:linear-gradient(120deg,#9b7cff,#657fff);color:white;font-size:15px;font-weight:750;cursor:pointer;transition:transform .2s,filter .2s}
+    button:hover{filter:brightness(1.12);transform:translateY(-1px)}
+    button:disabled{opacity:.6;cursor:wait;transform:none}
+    .status{min-height:24px;padding:12px 5px 2px;color:var(--muted);font-size:13px;text-align:center}
+    .features{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:22px}
+    .feature{border:1px solid #ffffff12;background:#ffffff08;border-radius:16px;padding:17px;text-align:center}
+    .feature b{display:block;font-size:14px;margin:7px 0 4px}
+    .feature small{color:var(--muted);font-size:12px}
+    .ico{font-size:20px}
+    .note{text-align:center;color:#778197;font-size:12px;line-height:1.6;margin:25px auto 0;max-width:580px}
+    footer{text-align:center;color:#667087;font-size:12px;padding:20px}
+    @media(max-width:560px){.wrap{padding:46px 0}.panel{padding:10px}form{flex-direction:column}button{padding:16px}.features{grid-template-columns:1fr}.feature{display:flex;align-items:center;gap:12px;text-align:left}.feature b{margin:0 0 3px}.ico{width:28px}}
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="brand"><div class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2"><path d="M8 5v14l11-7z"/></svg></div>ReelSave</div>
+    <h1>Save the reels<br><span>you love.</span></h1>
+    <p class="sub">Paste an Instagram video link and download it in a few seconds.</p>
+    <section class="panel">
+      <form id="download-form">
+        <input id="url" name="url" type="url" placeholder="Paste Instagram Reel URL here..." autocomplete="url" required>
+        <button id="submit" type="submit">Download video</button>
+      </form>
+      <div class="status" id="status" role="status" aria-live="polite"></div>
+    </section>
+    <section class="features">
+      <div class="feature"><span class="ico">⚡</span><div><b>Simple & fast</b><small>Just paste a link</small></div></div>
+      <div class="feature"><span class="ico">⬇️</span><div><b>Direct download</b><small>Save video to your device</small></div></div>
+      <div class="feature"><span class="ico">🔒</span><div><b>Privacy focused</b><small>No account required here</small></div></div>
+    </section>
+    <p class="note">Only download videos you own or have permission to save. Respect creators' rights, privacy, and Instagram's terms. Maximum file size: 100 MB.</p>
+  </main>
+  <footer>ReelSave · Built for responsible use</footer>
+<script>
+const form=document.getElementById('download-form');
+const button=document.getElementById('submit');
+const statusBox=document.getElementById('status');
+form.addEventListener('submit',async(event)=>{
+  event.preventDefault();
+  button.disabled=true;
+  button.textContent='Preparing...';
+  statusBox.textContent='Fetching your video. Please wait...';
+  try{
+    const response=await fetch('/download',{method:'POST',body:new FormData(form)});
+    if(!response.ok){
+      let message='Download failed. Please check the link and try again.';
+      try{const data=await response.json();if(data.error)message=data.error;}catch(_){}
+      throw new Error(message);
+    }
+    const blob=await response.blob();
+    const objectUrl=URL.createObjectURL(blob);
+    const link=document.createElement('a');
+    link.href=objectUrl;
+    link.download='instagram-reel.mp4';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+    statusBox.textContent='Your download should begin now.';
+  }catch(error){
+    statusBox.textContent=error.message||'Something went wrong.';
+  }finally{
+    button.disabled=false;
+    button.textContent='Download video';
+  }
+});
+</script>
+</body>
+</html>
