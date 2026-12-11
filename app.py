@@ -7,6 +7,8 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from flask import Flask,request,jsonify,render_template,redirect,url_for,session,flash,send_file
 from werkzeug.security import check_password_hash
+import jwt
+from jwt import PyJWKClient
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 app=Flask(__name__);app.secret_key=os.environ.get("FLASK_SECRET_KEY") or secrets.token_hex(32)
@@ -16,6 +18,29 @@ def db():
  dsn=os.environ.get("SUPABASE_DB_URL","").strip()
  if not dsn: raise RuntimeError("SUPABASE_DB_URL is missing")
  return psycopg2.connect(dsn,sslmode="require",connect_timeout=10)
+def supabase_user_id():
+ auth=request.headers.get("Authorization","")
+ if not auth.startswith("Bearer "): raise ValueError("Bearer token required")
+ token=auth[7:].strip()
+ base=os.environ.get("SUPABASE_URL","").rstrip("/")
+ if not base: raise RuntimeError("SUPABASE_URL is missing")
+ jwks=PyJWKClient(base+"/auth/v1/.well-known/jwks.json")
+ signing_key=jwks.get_signing_key_from_jwt(token)
+ claims=jwt.decode(token,signing_key.key,algorithms=["ES256","RS256"],audience="authenticated",issuer=base+"/auth/v1")
+ uid=claims.get("sub")
+ if not uid: raise ValueError("Invalid user token")
+ return uid
+def customer_auth(fn):
+ @wraps(fn)
+ def w(*a,**kw):
+  try: uid=supabase_user_id()
+  except Exception:
+   return jsonify(error="Valid Supabase sign-in required."),401
+  return fn(uid,*a,**kw)
+ return w
+def has_active_subscription(q,uid):
+ q.execute("SELECT EXISTS(SELECT 1 FROM public.subscriptions WHERE user_id=%s AND status='active' AND starts_at<=now() AND expires_at>now()) AS active",(uid,))
+ return bool(q.fetchone()["active"])
 def admin(fn):
  @wraps(fn)
  def w(*a,**kw):
@@ -47,6 +72,48 @@ def login():
 @app.post("/admin/logout")
 @admin
 def logout():session.clear();return redirect("/admin/login")
+@app.get("/api/v1/customer/keys")
+@customer_auth
+def customer_keys(uid):
+ try:
+  with db() as c:
+   with c.cursor(cursor_factory=RealDictCursor) as q:
+    q.execute("SELECT id,name,key_prefix,status,requests_per_minute,daily_request_limit,expires_at,last_used_at,created_at FROM private.api_keys WHERE user_id=%s ORDER BY created_at DESC",(uid,))
+    return jsonify(keys=[dict(x) for x in q.fetchall()])
+ except Exception:app.logger.exception("customer keys");return jsonify(error="Database unavailable."),503
+@app.post("/api/v1/customer/keys")
+@customer_auth
+def customer_create_key(uid):
+ b=request.get_json(silent=True) or {};name=str(b.get("name","")).strip()[:80]
+ if not name:return jsonify(error="Key name required."),400
+ try:
+  with db() as c:
+   with c.cursor(cursor_factory=RealDictCursor) as q:
+    if not has_active_subscription(q,uid):return jsonify(error="An active subscription is required to create API keys."),403
+    q.execute("SELECT COUNT(*)::int n FROM private.api_keys WHERE user_id=%s AND status='active'",(uid,))
+    if q.fetchone()["n"]>=5:return jsonify(error="Maximum 5 active keys per account."),409
+    raw="cnx_"+secrets.token_urlsafe(32);digest=hashlib.sha256(raw.encode()).hexdigest()
+    q.execute("""INSERT INTO private.api_keys(user_id,name,key_prefix,key_hash,status,requests_per_minute,daily_request_limit) VALUES(%s,%s,%s,%s,'active',60,1000) RETURNING id,name,key_prefix,status,requests_per_minute,daily_request_limit,expires_at,created_at""",(uid,name,raw[:12],digest))
+    return jsonify(key=raw,api_key=dict(q.fetchone())),201
+ except Exception:app.logger.exception("customer create key");return jsonify(error="Could not create API key."),503
+@app.post("/api/v1/customer/keys/<key_id>/revoke")
+@customer_auth
+def customer_revoke_key(uid,key_id):
+ try:
+  with db() as c:
+   with c.cursor() as q:q.execute("UPDATE private.api_keys SET status='revoked',updated_at=now() WHERE id=%s AND user_id=%s AND status='active'",(key_id,uid));n=q.rowcount
+  return jsonify(success=True) if n else (jsonify(error="Active key not found."),404)
+ except Exception:app.logger.exception("customer revoke");return jsonify(error="Database unavailable."),503
+@app.get("/api/v1/customer/usage")
+@customer_auth
+def customer_usage(uid):
+ try:
+  with db() as c:
+   with c.cursor(cursor_factory=RealDictCursor) as q:
+    q.execute("""SELECT COUNT(*)::int total_requests,COUNT(*) FILTER(WHERE u.created_at>=date_trunc('day',now()))::int today_requests,COUNT(*) FILTER(WHERE u.http_status<400)::int successful_requests FROM private.api_usage u JOIN private.api_keys k ON k.id=u.api_key_id WHERE k.user_id=%s""",(uid,))
+    row=dict(q.fetchone());row["success_rate"]=round(100*row["successful_requests"]/row["total_requests"],1) if row["total_requests"] else 0
+    return jsonify(row)
+ except Exception:app.logger.exception("customer usage");return jsonify(error="Usage unavailable."),503
 @app.get("/api/v1/admin/keys")
 @admin
 def keys():
@@ -98,8 +165,9 @@ def authorize():
  try:
   with db() as c:
    with c.cursor(cursor_factory=RealDictCursor) as q:
-    q.execute("SELECT id,status,requests_per_minute,daily_request_limit,expires_at FROM private.api_keys WHERE key_hash=%s",(hashlib.sha256(raw.encode()).hexdigest(),));k=q.fetchone()
+    q.execute("SELECT id,user_id,status,requests_per_minute,daily_request_limit,expires_at FROM private.api_keys WHERE key_hash=%s",(hashlib.sha256(raw.encode()).hexdigest(),));k=q.fetchone()
     if not k or k["status"]!="active":return None,(jsonify(error="Invalid or inactive API key."),401)
+    if k["user_id"] and not has_active_subscription(q,k["user_id"]):return None,(jsonify(error="Subscription expired or inactive."),403)
     if k["expires_at"] and k["expires_at"]<=datetime.now(timezone.utc):return None,(jsonify(error="API key expired."),401)
     q.execute("SELECT COUNT(*)::int n FROM private.api_usage WHERE api_key_id=%s AND created_at>=now()-interval '1 minute'",(k["id"],))
     if q.fetchone()["n"]>=k["requests_per_minute"]:return None,(jsonify(error="Rate limit exceeded."),429)
